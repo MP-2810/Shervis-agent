@@ -1,4 +1,5 @@
 /target
+/.agent_tmp
 **/*.rs.bk
 .idea/
 .vscode/
