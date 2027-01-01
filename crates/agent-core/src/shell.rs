@@ -77,6 +77,11 @@ impl ShellAdapter for NativeShellAdapter {
             .map_err(|e| ShellError::Spawn(e.to_string()))?;
 
         let pid = child.id();
+        // On Windows the child is placed in a Job Object so timeout/cancel kills the whole tree.
+        #[cfg(windows)]
+        let job = ProcessJob::attach(&child);
+        #[cfg(not(windows))]
+        let job: Option<ProcessJob> = None;
         let cap = req.max_capture_bytes;
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -111,12 +116,12 @@ impl ShellAdapter for NativeShellAdapter {
         let (exit_code, timed_out, cancelled) = match outcome {
             WaitOutcome::Exited(code) => (code, false, false),
             WaitOutcome::TimedOut => {
-                kill_tree(&mut child, pid);
+                kill_tree(&mut child, pid, job.as_ref());
                 let _ = child.wait().await;
                 (None, true, false)
             }
             WaitOutcome::Cancelled => {
-                kill_tree(&mut child, pid);
+                kill_tree(&mut child, pid, job.as_ref());
                 let _ = child.wait().await;
                 (None, false, true)
             }
@@ -188,7 +193,7 @@ fn build_command(req: &ShellRequest) -> tokio::process::Command {
 }
 
 #[cfg(unix)]
-fn kill_tree(_child: &mut Child, pid: Option<u32>) {
+fn kill_tree(_child: &mut Child, pid: Option<u32>, _job: Option<&ProcessJob>) {
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
 
@@ -205,11 +210,84 @@ fn build_command(req: &ShellRequest) -> tokio::process::Command {
 }
 
 #[cfg(windows)]
-fn kill_tree(child: &mut Child, _pid: Option<u32>) {
-    // TODO(windows): attach Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) for a full
-    // process-tree kill; `start_kill` only stops the immediate child.
-    let _ = child.start_kill();
+fn kill_tree(child: &mut Child, _pid: Option<u32>, job: Option<&ProcessJob>) {
+    match job {
+        Some(job) => job.terminate(),
+        None => {
+            // Job attachment failed; still stop the immediate child.
+            let _ = child.start_kill();
+        }
+    }
 }
+
+/// Windows: every spawned shell is assigned to a Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so terminating the job (or closing the handle)
+/// takes the whole process tree down with it.
+#[cfg(windows)]
+struct ProcessJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl ProcessJob {
+    fn attach(child: &Child) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: plain Win32 calls on handles owned by this guard.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let assigned = match child.raw_handle() {
+                Some(process) => AssignProcessToJobObject(job, process),
+                None => 0,
+            };
+            if configured == 0 || assigned == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { handle: job })
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `handle` stays valid until Drop closes it.
+        unsafe {
+            TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+
+        // SAFETY: closes the job handle; KILL_ON_JOB_CLOSE reaps leftover descendants.
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct ProcessJob;
 
 #[cfg(not(any(unix, windows)))]
 fn build_command(req: &ShellRequest) -> tokio::process::Command {
@@ -219,7 +297,7 @@ fn build_command(req: &ShellRequest) -> tokio::process::Command {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn kill_tree(child: &mut Child, _pid: Option<u32>) {
+fn kill_tree(child: &mut Child, _pid: Option<u32>, _job: Option<&ProcessJob>) {
     let _ = child.start_kill();
 }
 
@@ -303,5 +381,66 @@ mod tests {
         assert_eq!(out.exit_code, Some(0));
         assert!(out.capture_truncated);
         assert_eq!(out.stdout.len(), 1024);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn request(command: &str, timeout: Duration) -> ShellRequest {
+        ShellRequest {
+            command: command.to_string(),
+            cwd: std::env::temp_dir(),
+            timeout,
+            max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
+        }
+    }
+
+    async fn pid_alive(pid: u32) -> bool {
+        let filter = format!("PID eq {pid}");
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .output()
+            .expect("tasklist");
+        String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_shell_timeout_kills_job_process_tree() {
+        let pid_file =
+            std::env::temp_dir().join(format!("shervis-grandchild-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!(
+            "$p = Start-Process -PassThru -WindowStyle Hidden powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60'; Set-Content -Path '{}' -Value $p.Id; Wait-Process -Id $p.Id",
+            pid_file.display()
+        );
+
+        let adapter = NativeShellAdapter;
+        let started = Instant::now();
+        let out = adapter
+            .run(
+                request(&script, Duration::from_secs(8)),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(out.timed_out, "expected timed_out, got {out:?}");
+        assert!(started.elapsed() < Duration::from_secs(60));
+
+        let raw = std::fs::read_to_string(&pid_file).expect("grandchild pid file was not written");
+        let _ = std::fs::remove_file(&pid_file);
+        let pid: u32 = raw.trim().parse().expect("pid is not a number");
+
+        let mut alive = true;
+        for _ in 0..20 {
+            if !pid_alive(pid).await {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!alive, "grandchild {pid} survived the timeout");
     }
 }
