@@ -229,6 +229,7 @@ struct ProcessJob {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 impl ProcessJob {
     fn attach(child: &Child) -> Option<Self> {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -275,6 +276,7 @@ impl ProcessJob {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 impl Drop for ProcessJob {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -285,6 +287,14 @@ impl Drop for ProcessJob {
         }
     }
 }
+
+// The guard only owns a kernel handle; Send/Sync lets the async fn hold it across awaits.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe impl Send for ProcessJob {}
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe impl Sync for ProcessJob {}
 
 #[cfg(not(windows))]
 struct ProcessJob;
