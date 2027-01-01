@@ -24,6 +24,11 @@ pub const DEFAULT_SHELL_ALLOW_PREFIXES: [&str; 6] = [
 /// Any of them downgrades even a whitelisted prefix to `Ask`.
 const SHELL_METACHARACTERS: [&str; 9] = [";", "&", "|", "`", "$(", ">", "<", "\n", "\r"];
 
+/// Fragments that turn an otherwise read-only allowlisted command into a write or
+/// arbitrary-file-access vector (e.g. `git log --output=<path>`, `git diff --ext-diff`).
+/// Any of them downgrades even a whitelisted prefix to `Ask`.
+const SHELL_DANGEROUS_FRAGMENTS: [&str; 3] = ["--output", "--ext-diff", "--no-index"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     Allow,
@@ -248,6 +253,14 @@ impl PolicyEngine {
                 reason: "command contains shell metacharacters".to_string(),
             };
         }
+        if let Some(fragment) = SHELL_DANGEROUS_FRAGMENTS
+            .iter()
+            .find(|f| trimmed.contains(*f))
+        {
+            return PolicyDecision::Ask {
+                reason: format!("command contains dangerous fragment `{fragment}`"),
+            };
+        }
         let allowlisted = self
             .config
             .shell_allow_prefixes
@@ -424,6 +437,33 @@ mod tests {
         // missing file: allowed through the gate, the tool itself reports the error
         assert_eq!(
             engine.evaluate(&call("read_file", json!({"path": "missing.txt"}))),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn test_policy_shell_blocks_allowlisted_write_or_exec_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = PolicyEngine::new(tmp.path()).unwrap();
+
+        for evil in [
+            "git log --output=/tmp/x -1",
+            "git diff --output=out.txt",
+            "git diff --ext-diff",
+            "git diff --no-index a b",
+        ] {
+            let decision = engine.evaluate(&call("shell_exec", json!({"command": evil})));
+            assert!(
+                matches!(decision, PolicyDecision::Ask { .. }),
+                "{evil} should be downgraded to Ask, got {decision:?}"
+            );
+        }
+        // plain allowlisted forms stay accepted
+        assert_eq!(
+            engine.evaluate(&call(
+                "shell_exec",
+                json!({"command": "git log --oneline -5"})
+            )),
             PolicyDecision::Allow
         );
     }

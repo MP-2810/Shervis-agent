@@ -24,3 +24,4 @@ crossterm = { version = "0.28", features = ["event-stream"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 directories = "6"
+unicode-width = "0.2"

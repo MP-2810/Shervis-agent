@@ -5,6 +5,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, AppState, TranscriptEntry, truncate_chars};
 
@@ -175,22 +176,10 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
     let text = app.input.text();
     let cursor = app.input.cursor_char();
 
-    // Locate the cursor in (line, column) in char units.
-    let mut cursor_line = 0usize;
-    let mut cursor_col = 0usize;
-    for (index, ch) in text.chars().enumerate() {
-        if index == cursor {
-            break;
-        }
-        if ch == '\n' {
-            cursor_line += 1;
-            cursor_col = 0;
-        } else {
-            cursor_col += 1;
-        }
-    }
+    // Locate the cursor in (line, display column), counting wide (CJK) chars as two cells.
+    let (cursor_line, cursor_col) = cursor_display_pos(text, cursor);
 
-    let prompt_width = PROMPT.chars().count();
+    let prompt_width = UnicodeWidthStr::width(PROMPT);
     let mut display: Vec<String> = text
         .split('\n')
         .enumerate()
@@ -291,4 +280,40 @@ fn short_path(path: &str, max_chars: usize) -> String {
             .collect()
     };
     format!("…{tail}")
+}
+
+/// Position of the `char`-indexed cursor as (line, display column), with CJK and
+/// other wide characters counted as two terminal cells.
+fn cursor_display_pos(text: &str, cursor_char: usize) -> (usize, usize) {
+    let mut line = 0usize;
+    let mut col = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        if index == cursor_char {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+    }
+    (line, col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cursor_display_pos;
+
+    #[test]
+    fn test_cursor_display_pos_counts_wide_chars_as_two_cells() {
+        assert_eq!(cursor_display_pos("", 0), (0, 0));
+        assert_eq!(cursor_display_pos("abc", 2), (0, 2));
+        assert_eq!(cursor_display_pos("你好", 1), (0, 2));
+        assert_eq!(cursor_display_pos("你好", 2), (0, 4));
+        assert_eq!(cursor_display_pos("a你b", 2), (0, 3));
+        assert_eq!(cursor_display_pos("你好\nab", 4), (1, 1));
+        // combining marks take no cell
+        assert_eq!(cursor_display_pos("e\u{301}", 2), (0, 1));
+    }
 }
