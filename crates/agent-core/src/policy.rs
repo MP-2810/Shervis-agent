@@ -102,21 +102,25 @@ impl PolicyEngine {
         }
         let root = &self.config.workspace_root;
         let raw_path = Path::new(raw);
+
+        // Only the user-supplied path is checked for traversal: the canonical root itself
+        // carries a Prefix component on Windows (`\\?\C:\...`) and must not be rejected.
+        for component in raw_path.components() {
+            match component {
+                Component::ParentDir => return Err(PolicyError::PathEscape(raw.to_string())),
+                // Drive-relative Windows paths such as `C:foo.txt` are neither absolute nor safe.
+                Component::Prefix(_) if !raw_path.is_absolute() => {
+                    return Err(PolicyError::PathEscape(raw.to_string()));
+                }
+                _ => {}
+            }
+        }
+
         let joined = if raw_path.is_absolute() {
             raw_path.to_path_buf()
         } else {
             root.join(raw_path)
         };
-
-        // No `..` anywhere, existing or not: lexical traversal is never useful inside the
-        // workspace and keeping it out makes the ancestor walk trivially safe.
-        for component in joined.components() {
-            match component {
-                Component::ParentDir => return Err(PolicyError::PathEscape(raw.to_string())),
-                Component::Prefix(_) => return Err(PolicyError::PathEscape(raw.to_string())),
-                Component::Normal(_) | Component::RootDir | Component::CurDir => {}
-            }
-        }
 
         if must_exist {
             let canonical = std::fs::canonicalize(&joined)?;
@@ -408,6 +412,15 @@ mod tests {
         let mut bad = call("read_file", json!({"path": "file.txt"}));
         bad.function.arguments = "{not json".to_string();
         assert!(matches!(engine.evaluate(&bad), PolicyDecision::Deny { .. }));
+        // absolute path that lands inside the canonicalized workspace root is fine
+        let inside_abs = engine.workspace_root().join("file.txt");
+        assert_eq!(
+            engine.evaluate(&call(
+                "read_file",
+                json!({"path": inside_abs.to_string_lossy()})
+            )),
+            PolicyDecision::Allow
+        );
         // missing file: allowed through the gate, the tool itself reports the error
         assert_eq!(
             engine.evaluate(&call("read_file", json!({"path": "missing.txt"}))),
