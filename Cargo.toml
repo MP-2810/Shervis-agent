@@ -19,3 +19,8 @@ tokio-util = "0.7"
 ignore = "0.4"
 regex = "1"
 tempfile = "3"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+directories = "6"

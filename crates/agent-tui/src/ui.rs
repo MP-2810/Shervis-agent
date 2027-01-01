@@ -1,0 +1,294 @@
+//! Pure rendering: turns an `App` snapshot into ratatui widgets. No I/O, no state changes.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+use crate::app::{App, AppState, TranscriptEntry, truncate_chars};
+
+const PROMPT: &str = "› ";
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(4),
+    ])
+    .split(area);
+
+    draw_status(frame, chunks[0], app);
+    draw_transcript(frame, chunks[1], app);
+    draw_input(frame, chunks[2], app);
+    if app.pending_approval.is_some() {
+        draw_approval(frame, area, app);
+    }
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
+    let status_style = match app.state {
+        AppState::Idle => Style::default().fg(Color::Green),
+        AppState::Running { .. } => Style::default().fg(Color::Yellow),
+        AppState::Approval => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+    };
+    let workspace = short_path(&app.workspace.to_string_lossy(), 32);
+    let line = Line::from(vec![
+        Span::styled(
+            "[Shervis]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" | "),
+        Span::styled(app.model_name.clone(), Style::default().fg(Color::Magenta)),
+        Span::raw(" | "),
+        Span::raw(workspace),
+        Span::raw(" | "),
+        Span::styled(app.status_text(), status_style),
+        Span::raw(" | ? shortcuts: Enter send · PgUp/PgDn scroll · Ctrl+C stop/quit"),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_transcript(frame: &mut Frame, area: Rect, app: &App) {
+    let lines = build_transcript_lines(app);
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_lines: usize = paragraph.line_count(area.width);
+    let visible = area.height as usize;
+    let offset = if app.auto_scroll {
+        0
+    } else {
+        app.scroll_offset
+    };
+    let scroll = total_lines.saturating_sub(visible.saturating_add(offset));
+    let scroll_u16 = scroll.min(u16::MAX as usize) as u16;
+    frame.render_widget(paragraph.scroll((scroll_u16, 0)), area);
+}
+
+fn build_transcript_lines(app: &App) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for entry in &app.entries {
+        match entry {
+            TranscriptEntry::User(text) => {
+                push_prefixed(
+                    &mut lines,
+                    Span::styled(
+                        "You: ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    text,
+                );
+            }
+            TranscriptEntry::Assistant(text) => {
+                push_prefixed(
+                    &mut lines,
+                    Span::styled(
+                        "Shervis: ",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    text,
+                );
+            }
+            TranscriptEntry::Reasoning(text) => {
+                push_prefixed(
+                    &mut lines,
+                    Span::styled(
+                        "· thinking: ",
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                    text,
+                );
+            }
+            TranscriptEntry::Tool {
+                name,
+                summary,
+                is_error,
+                spilled,
+            } => {
+                let color = if *is_error { Color::Red } else { Color::Yellow };
+                let mut spans = vec![
+                    Span::styled(format!("⚙ {name} "), Style::default().fg(color)),
+                    Span::styled(summary.clone(), Style::default().fg(Color::Gray)),
+                ];
+                if let Some(path) = spilled {
+                    spans.push(Span::styled(
+                        format!(" [saved: {}]", path.display()),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+            TranscriptEntry::Error(text) => {
+                push_prefixed(
+                    &mut lines,
+                    Span::styled(
+                        "✖ error: ",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ),
+                    text,
+                );
+            }
+            TranscriptEntry::Info(text) => {
+                push_prefixed(
+                    &mut lines,
+                    Span::styled("· ", Style::default().fg(Color::DarkGray)),
+                    text,
+                );
+            }
+        }
+    }
+    lines
+}
+
+fn push_prefixed(lines: &mut Vec<Line<'static>>, prefix: Span<'static>, body: &str) {
+    for (index, part) in body.split('\n').enumerate() {
+        if index == 0 {
+            lines.push(Line::from(vec![
+                prefix.clone(),
+                Span::raw(part.to_string()),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::raw(part.to_string()),
+            ]));
+        }
+    }
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default().borders(Borders::ALL).title(" Input ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let text = app.input.text();
+    let cursor = app.input.cursor_char();
+
+    // Locate the cursor in (line, column) in char units.
+    let mut cursor_line = 0usize;
+    let mut cursor_col = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        if index == cursor {
+            break;
+        }
+        if ch == '\n' {
+            cursor_line += 1;
+            cursor_col = 0;
+        } else {
+            cursor_col += 1;
+        }
+    }
+
+    let prompt_width = PROMPT.chars().count();
+    let mut display: Vec<String> = text
+        .split('\n')
+        .enumerate()
+        .map(|(index, part)| {
+            if index == 0 {
+                format!("{PROMPT}{part}")
+            } else {
+                format!("  {part}")
+            }
+        })
+        .collect();
+    if display.is_empty() {
+        display.push(PROMPT.to_string());
+    }
+
+    let inner_height = inner.height as usize;
+    let top_line = (cursor_line + 1).saturating_sub(inner_height);
+    let visible: Vec<String> = display
+        .into_iter()
+        .skip(top_line)
+        .take(inner_height)
+        .collect();
+
+    frame.render_widget(Paragraph::new(visible.join("\n")), inner);
+
+    if matches!(app.state, AppState::Idle) {
+        let col_abs = cursor_col + if cursor_line == 0 { prompt_width } else { 2 };
+        let x = inner
+            .x
+            .saturating_add((col_abs.min(u16::MAX as usize)) as u16)
+            .min(inner.x + inner.width.saturating_sub(1));
+        let y = inner
+            .y
+            .saturating_add((cursor_line - top_line) as u16)
+            .min(inner.y + inner.height.saturating_sub(1));
+        frame.set_cursor_position(Position::new(x, y));
+    }
+}
+
+fn draw_approval(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(request) = &app.pending_approval else {
+        return;
+    };
+    let width = (area.width * 3 / 4).max(40).min(area.width);
+    let height = (area.height / 2).max(8).min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+        .title(" Approval required ");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("Tool: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(request.tool_name.clone()),
+            Span::styled("  id: ", Style::default().fg(Color::DarkGray)),
+            Span::raw(request.tool_call_id.clone()),
+        ]),
+        Line::from(vec![
+            Span::styled("Reason: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(request.reason.clone()),
+        ]),
+        Line::from(Span::styled(
+            "Arguments:",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw(truncate_chars(&request.arguments, 800))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[y / Enter] Allow once    [n / Esc] Deny    [Ctrl+C] Cancel turn",
+            Style::default().fg(Color::Cyan),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn short_path(path: &str, max_chars: usize) -> String {
+    if path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    let tail: String = {
+        let chars: Vec<char> = path.chars().collect();
+        chars[chars.len() - (max_chars.saturating_sub(1))..]
+            .iter()
+            .collect()
+    };
+    format!("…{tail}")
+}
