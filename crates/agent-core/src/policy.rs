@@ -4,6 +4,7 @@
 //! interacts with the user: it only answers `Allow`, `Ask` or `Deny`. The caller
 //! (Engine / TUI) is responsible for turning `Ask` into a prompt.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -56,6 +57,59 @@ pub struct PolicyConfig {
 
 pub struct PolicyEngine {
     config: PolicyConfig,
+}
+
+/// What a single "allow for this session" approval covers. `Tool` is limited to
+/// `write_file` / `edit_file`; `ShellPrefix` is a metacharacter-free command prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SessionAllowScope {
+    Tool(String),
+    ShellPrefix(String),
+}
+
+impl SessionAllowScope {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Tool(name) => format!("tool: {name}"),
+            Self::ShellPrefix(prefix) => format!("shell prefix: {prefix}"),
+        }
+    }
+}
+
+/// Per-session approvals granted from the TUI with `[a]`. Cleared on `/clear` or when a
+/// new engine session starts; the static policy always runs first regardless.
+#[derive(Debug, Clone, Default)]
+pub struct SessionAllowlist {
+    tools: HashSet<String>,
+    shell_prefixes: HashSet<String>,
+}
+
+impl SessionAllowlist {
+    pub fn insert(&mut self, scope: SessionAllowScope) {
+        match scope {
+            SessionAllowScope::Tool(name) => {
+                self.tools.insert(name);
+            }
+            SessionAllowScope::ShellPrefix(prefix) => {
+                self.shell_prefixes.insert(prefix);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.tools.clear();
+        self.shell_prefixes.clear();
+    }
+
+    pub fn allows_tool(&self, name: &str) -> bool {
+        self.tools.contains(name)
+    }
+
+    pub fn allows_shell_command(&self, trimmed_cmd: &str) -> bool {
+        self.shell_prefixes
+            .iter()
+            .any(|prefix| command_matches_prefix(trimmed_cmd, prefix))
+    }
 }
 
 impl PolicyEngine {
@@ -170,8 +224,20 @@ impl PolicyEngine {
         Ok(resolved)
     }
 
-    /// Static verdict for a model-issued tool call.
+    /// Static verdict for a model-issued tool call (same as `evaluate_with_session` with an
+    /// empty session allowlist).
     pub fn evaluate(&self, call: &ToolCall) -> PolicyDecision {
+        self.evaluate_with_session(call, &SessionAllowlist::default())
+    }
+
+    /// Verdict that also honors per-session approvals. Static checks (path escape, shell
+    /// metacharacters, dangerous fragments, empty command) always run first and can never
+    /// be overridden by `session`.
+    pub fn evaluate_with_session(
+        &self,
+        call: &ToolCall,
+        session: &SessionAllowlist,
+    ) -> PolicyDecision {
         let args: Value = match serde_json::from_str(&call.function.arguments) {
             Ok(value @ Value::Object(_)) => value,
             Ok(_) | Err(_) => {
@@ -194,11 +260,9 @@ impl PolicyEngine {
                 }
                 match call.function.name.as_str() {
                     "read_file" => PolicyDecision::Allow,
-                    _ => PolicyDecision::Ask {
-                        reason: format!(
-                            "{} modifies workspace path: {raw_path}",
-                            call.function.name
-                        ),
+                    other if session.allows_tool(other) => PolicyDecision::Allow,
+                    other => PolicyDecision::Ask {
+                        reason: format!("{other} modifies workspace path: {raw_path}"),
                     },
                 }
             }
@@ -209,11 +273,81 @@ impl PolicyEngine {
                         reason: "shell_exec requires a string `command` argument".to_string(),
                     };
                 };
-                self.evaluate_shell(command)
+                let trimmed = command.trim();
+                if trimmed.is_empty() {
+                    return PolicyDecision::Deny {
+                        reason: "empty shell command".to_string(),
+                    };
+                }
+                if let Some(metachar) = SHELL_METACHARACTERS.iter().find(|m| trimmed.contains(**m))
+                {
+                    return PolicyDecision::Ask {
+                        reason: format!("command contains shell metacharacter `{metachar}`"),
+                    };
+                }
+                if let Some(fragment) = SHELL_DANGEROUS_FRAGMENTS
+                    .iter()
+                    .find(|f| trimmed.contains(*f))
+                {
+                    return PolicyDecision::Ask {
+                        reason: format!("command contains dangerous fragment `{fragment}`"),
+                    };
+                }
+                let allowlisted = self
+                    .config
+                    .shell_allow_prefixes
+                    .iter()
+                    .any(|prefix| command_matches_prefix(trimmed, prefix))
+                    || session.allows_shell_command(trimmed);
+                if allowlisted {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::Ask {
+                        reason: "command is not in the read-only allowlist".to_string(),
+                    }
+                }
             }
             other => PolicyDecision::Deny {
                 reason: format!("unknown tool: {other}"),
             },
+        }
+    }
+
+    /// Extract the scope a "allow for this session" approval would cover, or `None` when
+    /// this call must never be rememberable (dangerous fragments, metacharacters, other tools).
+    pub fn session_allow_scope_for(&self, call: &ToolCall) -> Option<SessionAllowScope> {
+        let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
+        if !args.is_object() {
+            return None;
+        }
+        match call.function.name.as_str() {
+            "write_file" | "edit_file" => Some(SessionAllowScope::Tool(call.function.name.clone())),
+            "shell_exec" => {
+                let trimmed = args.get("command")?.as_str()?.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if SHELL_METACHARACTERS.iter().any(|m| trimmed.contains(m)) {
+                    return None;
+                }
+                if SHELL_DANGEROUS_FRAGMENTS
+                    .iter()
+                    .any(|f| trimmed.contains(f))
+                {
+                    return None;
+                }
+                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                let prefix = match tokens.as_slice() {
+                    [] => return None,
+                    [single] => (*single).to_string(),
+                    [first, second, ..] if is_subcommand_token(second) => {
+                        format!("{first} {second}")
+                    }
+                    _ => trimmed.to_string(),
+                };
+                Some(SessionAllowScope::ShellPrefix(prefix))
+            }
+            _ => None,
         }
     }
 
@@ -240,40 +374,17 @@ impl PolicyEngine {
             }),
         }
     }
+}
 
-    fn evaluate_shell(&self, command: &str) -> PolicyDecision {
-        let trimmed = command.trim();
-        if trimmed.is_empty() {
-            return PolicyDecision::Deny {
-                reason: "empty shell command".to_string(),
-            };
-        }
-        if SHELL_METACHARACTERS.iter().any(|m| trimmed.contains(m)) {
-            return PolicyDecision::Ask {
-                reason: "command contains shell metacharacters".to_string(),
-            };
-        }
-        if let Some(fragment) = SHELL_DANGEROUS_FRAGMENTS
-            .iter()
-            .find(|f| trimmed.contains(*f))
-        {
-            return PolicyDecision::Ask {
-                reason: format!("command contains dangerous fragment `{fragment}`"),
-            };
-        }
-        let allowlisted = self
-            .config
-            .shell_allow_prefixes
-            .iter()
-            .any(|prefix| command_matches_prefix(trimmed, prefix));
-        if allowlisted {
-            PolicyDecision::Allow
-        } else {
-            PolicyDecision::Ask {
-                reason: "command is not in the read-only allowlist".to_string(),
-            }
-        }
+/// A shell sub-command token: starts with an ASCII letter and otherwise only letters, digits,
+/// `_` or `-` (so paths, flags and fragments like `../x` or `--output=x` never qualify).
+fn is_subcommand_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
     }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn command_matches_prefix(command: &str, prefix: &str) -> bool {
@@ -505,6 +616,250 @@ mod tests {
         // prefix must end on a word boundary
         assert!(matches!(
             engine.evaluate(&call("shell_exec", json!({"command": "lsfoo"}))),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    #[test]
+    fn test_session_allow_write_and_edit_still_blocks_path_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("inside.txt"), "hello").unwrap();
+        let engine = PolicyEngine::new(&root).unwrap();
+
+        let mut allows = SessionAllowlist::default();
+        allows.insert(SessionAllowScope::Tool("write_file".to_string()));
+        allows.insert(SessionAllowScope::Tool("edit_file".to_string()));
+
+        // inside the workspace: allowed once the tool is in the session allowlist
+        assert_eq!(
+            engine.evaluate_with_session(
+                &call("write_file", json!({"path": "new.txt", "content": "x"})),
+                &allows
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine.evaluate_with_session(
+                &call(
+                    "edit_file",
+                    json!({"path": "inside.txt", "old_text": "hello", "new_text": "hi"})
+                ),
+                &allows
+            ),
+            PolicyDecision::Allow
+        );
+
+        // escaping paths are denied even with a session allow
+        assert!(matches!(
+            engine.evaluate_with_session(
+                &call(
+                    "write_file",
+                    json!({"path": "../escape.txt", "content": "x"})
+                ),
+                &allows
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate_with_session(
+                &call(
+                    "edit_file",
+                    json!({"path": "../escape.txt", "old_text": "a", "new_text": "b"})
+                ),
+                &allows
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("secret.txt"), "s").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            assert!(matches!(
+                engine.evaluate_with_session(
+                    &call(
+                        "write_file",
+                        json!({"path": "link/secret.txt", "content": "x"})
+                    ),
+                    &allows
+                ),
+                PolicyDecision::Deny { .. }
+            ));
+            assert!(matches!(
+                engine.evaluate_with_session(
+                    &call(
+                        "edit_file",
+                        json!({"path": "link/secret.txt", "old_text": "s", "new_text": "x"})
+                    ),
+                    &allows
+                ),
+                PolicyDecision::Deny { .. }
+            ));
+        }
+
+        // only write_file / edit_file can be remembered as a tool scope
+        assert_eq!(
+            engine.session_allow_scope_for(&call("write_file", json!({"path": "x"}))),
+            Some(SessionAllowScope::Tool("write_file".to_string()))
+        );
+        assert_eq!(
+            engine.session_allow_scope_for(&call("edit_file", json!({"path": "x"}))),
+            Some(SessionAllowScope::Tool("edit_file".to_string()))
+        );
+        assert_eq!(
+            engine.session_allow_scope_for(&call("read_file", json!({"path": "x"}))),
+            None
+        );
+        assert_eq!(
+            engine.session_allow_scope_for(&call("glob_grep", json!({"pattern": "x"}))),
+            None
+        );
+
+        // without a session allow the write still asks
+        assert!(matches!(
+            engine.evaluate_with_session(
+                &call("write_file", json!({"path": "other.txt", "content": "x"})),
+                &SessionAllowlist::default()
+            ),
+            PolicyDecision::Ask { .. }
+        ));
+        assert_eq!(
+            SessionAllowScope::Tool("write_file".to_string()).display_label(),
+            "tool: write_file"
+        );
+    }
+
+    #[test]
+    fn test_session_allow_shell_prefix_still_blocks_metachars_and_dangerous_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = PolicyEngine::new(tmp.path()).unwrap();
+
+        // prefix extraction rules
+        assert_eq!(
+            engine.session_allow_scope_for(&call(
+                "shell_exec",
+                json!({"command": "cargo test --workspace"})
+            )),
+            Some(SessionAllowScope::ShellPrefix("cargo test".to_string()))
+        );
+        assert_eq!(
+            engine.session_allow_scope_for(&call("shell_exec", json!({"command": "pwd"}))),
+            Some(SessionAllowScope::ShellPrefix("pwd".to_string()))
+        );
+        // second token is not a plain subcommand -> keep the exact trimmed command
+        assert_eq!(
+            engine.session_allow_scope_for(&call("shell_exec", json!({"command": "rm -rf build"}))),
+            Some(SessionAllowScope::ShellPrefix("rm -rf build".to_string()))
+        );
+        assert_eq!(
+            engine.session_allow_scope_for(&call("shell_exec", json!({"command": "rm -f build"}))),
+            Some(SessionAllowScope::ShellPrefix("rm -f build".to_string()))
+        );
+        assert_eq!(
+            engine.session_allow_scope_for(&call(
+                "shell_exec",
+                json!({"command": "./run.sh --fast"})
+            )),
+            Some(SessionAllowScope::ShellPrefix(
+                "./run.sh --fast".to_string()
+            ))
+        );
+        assert_eq!(
+            engine.session_allow_scope_for(&call("shell_exec", json!({"command": "   "}))),
+            None
+        );
+        assert_eq!(
+            SessionAllowScope::ShellPrefix("cargo test".to_string()).display_label(),
+            "shell prefix: cargo test"
+        );
+
+        for evil in [
+            "cargo test && rm -rf /",
+            "cargo test; id",
+            "cargo test | cat",
+            "cargo test > out.txt",
+            "cargo test $(id)",
+            "cargo test `id`",
+            "cargo test\nid",
+        ] {
+            assert_eq!(
+                engine.session_allow_scope_for(&call("shell_exec", json!({"command": evil}))),
+                None,
+                "{evil} must not be rememberable"
+            );
+        }
+        for dangerous in [
+            "cargo test --output=out.txt",
+            "git diff --ext-diff",
+            "git diff --no-index a b",
+        ] {
+            assert_eq!(
+                engine.session_allow_scope_for(&call("shell_exec", json!({"command": dangerous}))),
+                None,
+                "{dangerous} must not be rememberable"
+            );
+        }
+
+        let mut allows = SessionAllowlist::default();
+        allows.insert(SessionAllowScope::ShellPrefix("cargo test".to_string()));
+        assert!(allows.allows_shell_command("cargo test -p agent-core"));
+        assert!(!allows.allows_shell_command("cargo testx"));
+        assert_eq!(
+            engine.evaluate_with_session(
+                &call("shell_exec", json!({"command": "cargo test -p agent-core"})),
+                &allows
+            ),
+            PolicyDecision::Allow
+        );
+        for evil in [
+            "cargo test && rm -rf /",
+            "cargo test; id",
+            "cargo test | cat",
+            "cargo test > out.txt",
+            "cargo test $(id)",
+            "cargo test `id`",
+            "cargo test --output=out.txt",
+            "cargo test --ext-diff",
+            "cargo test --no-index a b",
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_with_session(
+                        &call("shell_exec", json!({"command": evil})),
+                        &allows
+                    ),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{evil} must stay Ask even with a session allow"
+            );
+        }
+
+        // "rm -rf build" never widens to "rm"
+        let mut rm_allows = SessionAllowlist::default();
+        rm_allows.insert(SessionAllowScope::ShellPrefix("rm -rf build".to_string()));
+        assert_eq!(
+            engine.evaluate_with_session(
+                &call("shell_exec", json!({"command": "rm -rf build"})),
+                &rm_allows
+            ),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate_with_session(
+                &call("shell_exec", json!({"command": "rm -rf other"})),
+                &rm_allows
+            ),
+            PolicyDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate_with_session(
+                &call("shell_exec", json!({"command": "rm -rf"})),
+                &rm_allows
+            ),
             PolicyDecision::Ask { .. }
         ));
     }

@@ -24,8 +24,8 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use agent_core::engine::{AgentEngine, EngineConfig};
 use agent_core::policy::{DEFAULT_SHELL_ALLOW_PREFIXES, PolicyConfig, PolicyEngine};
 use agent_core::provider::openai_compat::OpenAiCompatProvider;
-use agent_core::schema::{Message, ModelProfile};
-use agent_core::session::{SessionMeta, SessionStore};
+use agent_core::schema::ModelProfile;
+use agent_core::session::SessionStore;
 use agent_core::shell::NativeShellAdapter;
 use agent_core::tools::{OutputLimiter, ToolRegistry};
 
@@ -114,11 +114,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let mut session = open_session(cli.session.clone(), &workspace, &profile)?;
-    if session.messages().is_empty() {
-        session.append(Message::system(config::system_prompt_text(
-            &config, &workspace,
-        )))?;
-    }
+    app::ensure_system_prompt(&mut session, &config, &workspace)?;
 
     if let Some(prompt) = cli.prompt {
         let mut stdout = io::stdout();
@@ -128,7 +124,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    run_tui(engine, session, profile, workspace).await
+    run_tui(engine, session, profile, workspace, config).await
 }
 
 fn cli_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -220,17 +216,7 @@ fn open_session(
     if existing {
         return Ok(SessionStore::load(&path)?);
     }
-    let session_id = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("session_{now}"));
-    let meta = SessionMeta {
-        session_id,
-        created_at_unix: now,
-        workspace_root: workspace.display().to_string(),
-        model: profile.model.clone(),
-    };
-    Ok(SessionStore::create(&path, meta)?)
+    Ok(app::create_session_file(path, workspace, &profile.model)?)
 }
 
 async fn run_tui(
@@ -238,8 +224,9 @@ async fn run_tui(
     session: SessionStore,
     profile: ModelProfile,
     workspace: PathBuf,
+    config: AppConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = App::new(engine, session, profile.name.clone(), workspace);
+    let mut app = App::with_config(engine, session, profile.name.clone(), workspace, config);
 
     // Restore the terminal before the default panic output if anything goes wrong.
     let default_hook = std::panic::take_hook();
