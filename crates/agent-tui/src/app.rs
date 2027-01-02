@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +18,9 @@ use agent_core::engine::{
 use agent_core::schema::{Message, Role};
 use agent_core::session::{SessionError, SessionMeta, SessionStore};
 
+use crate::clipboard::CopyOutcome;
 use crate::config::{self, AppConfig};
+use crate::selection::{DocPos, Selection, WrappedTranscript};
 
 /// A finished (or failed) turn handed back from the spawned task.
 pub type TurnResult = (SessionStore, Result<TurnSummary, EngineError>);
@@ -40,6 +44,28 @@ pub enum AppState {
 pub enum AppAction {
     None,
     Quit,
+    ToggleMouseCapture,
+    CopyToClipboard(String),
+}
+
+/// Screen-space rectangle (and origin) of the transcript pane from the latest frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TranscriptArea {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl TranscriptArea {
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        self.width > 0
+            && self.height > 0
+            && col >= self.x
+            && col < self.x.saturating_add(self.width)
+            && row >= self.y
+            && row < self.y.saturating_add(self.height)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +201,14 @@ pub struct App {
     pub state: AppState,
     pub pending_approval: Option<ApprovalRequest>,
     pub should_quit: bool,
+    /// Whether the terminal delivers mouse events to us (F2 / Alt+M toggles).
+    pub mouse_capture_enabled: bool,
+    pub selection: Option<Selection>,
+    /// Short "Copied N chars" style notice shown in the status bar.
+    pub copy_notice: Option<String>,
+    transcript: WrappedTranscript,
+    transcript_area: TranscriptArea,
+    transcript_scroll_top: usize,
     current_step: usize,
     cancel: Option<CancellationToken>,
     core_rx: Option<mpsc::Receiver<CoreEvent>>,
@@ -222,6 +256,12 @@ impl App {
             state: AppState::Idle,
             pending_approval: None,
             should_quit: false,
+            mouse_capture_enabled: true,
+            selection: None,
+            copy_notice: None,
+            transcript: WrappedTranscript::default(),
+            transcript_area: TranscriptArea::default(),
+            transcript_scroll_top: 0,
             current_step: 0,
             cancel: None,
             core_rx: None,
@@ -456,6 +496,8 @@ impl App {
         self.auto_scroll = true;
         self.assistant_entry = None;
         self.reasoning_entry = None;
+        self.selection = None;
+        self.copy_notice = None;
         self.engine.clear_session_allows();
 
         let previous = self.session.take();
@@ -492,6 +534,15 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
+        // Mouse capture toggle wins in every state. Ctrl+M is never bound (0x0d == Enter).
+        let is_toggle_mouse = key.code == KeyCode::F(2)
+            || (matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) && alt && !ctrl);
+        if is_toggle_mouse {
+            self.mouse_capture_enabled = !self.mouse_capture_enabled;
+            self.selection = None;
+            return AppAction::ToggleMouseCapture;
+        }
+
         // Scrolling works in every state.
         match key.code {
             KeyCode::PageUp => {
@@ -525,53 +576,57 @@ impl App {
         }
 
         match &self.state {
-            AppState::Idle => match key.code {
-                KeyCode::Char('c') | KeyCode::Char('q') if ctrl => {
-                    self.should_quit = true;
-                    AppAction::Quit
+            AppState::Idle => {
+                // any ordinary input key (or Esc) drops the highlight
+                self.selection = None;
+                match key.code {
+                    KeyCode::Char('c') | KeyCode::Char('q') if ctrl => {
+                        self.should_quit = true;
+                        AppAction::Quit
+                    }
+                    KeyCode::Enter if shift || alt => {
+                        self.input.insert_str("\n");
+                        AppAction::None
+                    }
+                    KeyCode::Enter => {
+                        self.submit_input();
+                        AppAction::None
+                    }
+                    KeyCode::Char('\n') | KeyCode::Char('\r') => {
+                        self.input.insert_str("\n");
+                        AppAction::None
+                    }
+                    KeyCode::Char(ch) if !ctrl => {
+                        self.input.insert_char(ch);
+                        AppAction::None
+                    }
+                    KeyCode::Backspace => {
+                        self.input.backspace();
+                        AppAction::None
+                    }
+                    KeyCode::Delete => {
+                        self.input.delete();
+                        AppAction::None
+                    }
+                    KeyCode::Left => {
+                        self.input.move_left();
+                        AppAction::None
+                    }
+                    KeyCode::Right => {
+                        self.input.move_right();
+                        AppAction::None
+                    }
+                    KeyCode::Home => {
+                        self.input.move_home();
+                        AppAction::None
+                    }
+                    KeyCode::End => {
+                        self.input.move_end();
+                        AppAction::None
+                    }
+                    _ => AppAction::None,
                 }
-                KeyCode::Enter if shift || alt => {
-                    self.input.insert_str("\n");
-                    AppAction::None
-                }
-                KeyCode::Enter => {
-                    self.submit_input();
-                    AppAction::None
-                }
-                KeyCode::Char('\n') | KeyCode::Char('\r') => {
-                    self.input.insert_str("\n");
-                    AppAction::None
-                }
-                KeyCode::Char(ch) if !ctrl => {
-                    self.input.insert_char(ch);
-                    AppAction::None
-                }
-                KeyCode::Backspace => {
-                    self.input.backspace();
-                    AppAction::None
-                }
-                KeyCode::Delete => {
-                    self.input.delete();
-                    AppAction::None
-                }
-                KeyCode::Left => {
-                    self.input.move_left();
-                    AppAction::None
-                }
-                KeyCode::Right => {
-                    self.input.move_right();
-                    AppAction::None
-                }
-                KeyCode::Home => {
-                    self.input.move_home();
-                    AppAction::None
-                }
-                KeyCode::End => {
-                    self.input.move_end();
-                    AppAction::None
-                }
-                _ => AppAction::None,
-            },
+            }
             AppState::Running { .. } | AppState::Approval => match key.code {
                 KeyCode::Esc => {
                     self.cancel_current();
@@ -600,6 +655,103 @@ impl App {
             self.scroll_up(delta_lines as usize);
         } else if delta_lines < 0 {
             self.scroll_down(delta_lines.unsigned_abs() as usize);
+        }
+    }
+
+    /// Record the transcript snapshot and screen geometry produced by the latest frame.
+    pub fn set_render_state(
+        &mut self,
+        transcript: WrappedTranscript,
+        area: TranscriptArea,
+        scroll_top: usize,
+    ) {
+        self.transcript = transcript;
+        self.transcript_area = area;
+        self.transcript_scroll_top = scroll_top;
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn set_copy_notice(&mut self, outcome: CopyOutcome) {
+        self.copy_notice = Some(if outcome.truncated {
+            format!("Copied {} chars (truncated)", outcome.chars_copied)
+        } else {
+            format!("Copied {} chars", outcome.chars_copied)
+        });
+    }
+
+    fn clamped_doc_pos(&self, col: u16, row: u16) -> DocPos {
+        let area = self.transcript_area;
+        if area.width == 0 || area.height == 0 {
+            return DocPos {
+                line: self.transcript_scroll_top,
+                col: 0,
+            };
+        }
+        let max_col = area.x + area.width - 1;
+        let max_row = area.y + area.height - 1;
+        let clamped_col = col.clamp(area.x, max_col);
+        let clamped_row = row.clamp(area.y, max_row);
+        DocPos {
+            line: self.transcript_scroll_top + (clamped_row - area.y) as usize,
+            col: clamped_col - area.x,
+        }
+    }
+
+    /// Handle one terminal mouse event; returns an action for main to execute.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
+        if !self.mouse_capture_enabled
+            || self.pending_approval.is_some()
+            || mouse.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            return AppAction::None;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.handle_mouse_scroll(1);
+                AppAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                self.handle_mouse_scroll(-1);
+                AppAction::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.transcript_area.contains(mouse.column, mouse.row) {
+                    let pos = self.clamped_doc_pos(mouse.column, mouse.row);
+                    self.selection = Some(Selection {
+                        anchor: pos,
+                        active: pos,
+                    });
+                } else {
+                    self.selection = None;
+                }
+                AppAction::None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let pos = self.clamped_doc_pos(mouse.column, mouse.row);
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.active = pos;
+                }
+                AppAction::None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(sel) = self.selection else {
+                    return AppAction::None;
+                };
+                if sel.is_empty() {
+                    self.selection = None;
+                    return AppAction::None;
+                }
+                let text = self.transcript.extract_text(sel);
+                if text.is_empty() {
+                    AppAction::None
+                } else {
+                    AppAction::CopyToClipboard(text)
+                }
+            }
+            _ => AppAction::None,
         }
     }
 
@@ -1583,5 +1735,167 @@ mod tests {
         assert!(result.is_ok());
         assert!(root.join("e.txt").exists());
         app.session = Some(session);
+    }
+
+    #[test]
+    fn test_toggle_mouse_capture_f2_and_alt_m_without_inserting_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = mock_engine(tmp.path(), vec![]);
+        let mut app = App::new(
+            engine,
+            SessionStore::in_memory(None),
+            "mock-model".to_string(),
+            tmp.path().to_path_buf(),
+        );
+        assert!(app.mouse_capture_enabled);
+
+        // F2 toggles off
+        let action = app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(action, AppAction::ToggleMouseCapture);
+        assert!(!app.mouse_capture_enabled);
+
+        // Alt+M toggles back on and must not type 'm' into the input box
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert_eq!(action, AppAction::ToggleMouseCapture);
+        assert!(app.mouse_capture_enabled);
+        assert!(app.input.text().is_empty());
+
+        // Ctrl+M is never bound
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+        assert_eq!(action, AppAction::None);
+        assert!(app.mouse_capture_enabled);
+        assert!(app.input.text().is_empty());
+
+        // plain 'm' still types normally
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.input.text(), "m");
+
+        // toggling clears an active selection
+        app.selection = Some(Selection {
+            anchor: DocPos { line: 0, col: 0 },
+            active: DocPos { line: 0, col: 3 },
+        });
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.selection.is_none());
+    }
+
+    fn render_frame(app: &mut App, width: u16, height: u16) {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    }
+
+    fn mouse_event(
+        kind: MouseEventKind,
+        column: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+    ) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn test_mouse_drag_copy_on_select_and_shift_passthrough() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = mock_engine(tmp.path(), vec![]);
+        let mut app = App::new(
+            engine,
+            SessionStore::in_memory(None),
+            "mock-model".to_string(),
+            tmp.path().to_path_buf(),
+        );
+        app.entries
+            .push(TranscriptEntry::Assistant("hello world".to_string()));
+        render_frame(&mut app, 80, 24);
+
+        // Transcript pane starts below the 1-row status bar. "Shervis: " is 9 cells wide,
+        // so cols 9..=10 on row 1 are "he".
+        let down = mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            9,
+            1,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(app.handle_mouse(down), AppAction::None);
+        assert!(app.selection.is_some());
+        let drag = mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            10,
+            1,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(app.handle_mouse(drag), AppAction::None);
+        let up = mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            10,
+            1,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(
+            app.handle_mouse(up),
+            AppAction::CopyToClipboard("he".to_string())
+        );
+
+        // plain click (no drag) clears the selection and copies nothing
+        app.selection = None;
+        let click_down = mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            9,
+            1,
+            KeyModifiers::NONE,
+        );
+        app.handle_mouse(click_down);
+        let click_up = mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            9,
+            1,
+            KeyModifiers::NONE,
+        );
+        assert_eq!(app.handle_mouse(click_up), AppAction::None);
+        assert!(app.selection.is_none());
+
+        // Shift + drag is passed through to the terminal (native copy fallback)
+        let shifted_down = mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            9,
+            1,
+            KeyModifiers::SHIFT,
+        );
+        assert_eq!(app.handle_mouse(shifted_down), AppAction::None);
+        assert!(app.selection.is_none());
+        let shifted_drag = mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            12,
+            1,
+            KeyModifiers::SHIFT,
+        );
+        assert_eq!(app.handle_mouse(shifted_drag), AppAction::None);
+        assert!(app.selection.is_none());
+        let shifted_up = mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            12,
+            1,
+            KeyModifiers::SHIFT,
+        );
+        assert_eq!(app.handle_mouse(shifted_up), AppAction::None);
+
+        // with mouse capture disabled, drag is ignored entirely
+        app.mouse_capture_enabled = false;
+        assert_eq!(
+            app.handle_mouse(mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                9,
+                1,
+                KeyModifiers::NONE
+            )),
+            AppAction::None
+        );
+        assert!(app.selection.is_none());
     }
 }

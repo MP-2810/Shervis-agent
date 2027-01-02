@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod clipboard;
 mod config;
+mod selection;
 mod ui;
 
 use std::io;
@@ -10,9 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEventKind,
-};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -263,7 +263,10 @@ async fn run_tui(
     Ok(())
 }
 
-async fn tui_loop<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
+async fn tui_loop<B: Backend + io::Write>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+) -> io::Result<()> {
     let mut events = EventStream::new();
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
@@ -271,15 +274,20 @@ async fn tui_loop<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::
             terminal_event = events.next() => {
                 match terminal_event {
                     Some(Ok(Event::Key(key))) => {
-                        if app.handle_key(key) == AppAction::Quit {
+                        let action = app.handle_key(key);
+                        if action == AppAction::Quit {
                             break;
                         }
+                        apply_action(action, terminal, app)?;
                     }
-                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                        MouseEventKind::ScrollUp => app.handle_mouse_scroll(1),
-                        MouseEventKind::ScrollDown => app.handle_mouse_scroll(-1),
-                        _ => {}
-                    },
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        let action = app.handle_mouse(mouse);
+                        apply_action(action, terminal, app)?;
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        // Wrapped row indices from the old width are stale.
+                        app.clear_selection();
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }
@@ -293,6 +301,31 @@ async fn tui_loop<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::
         }
         if app.should_quit {
             break;
+        }
+    }
+    Ok(())
+}
+
+fn apply_action<B: Backend + io::Write>(
+    action: AppAction,
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+) -> io::Result<()> {
+    match action {
+        AppAction::None | AppAction::Quit => {}
+        AppAction::ToggleMouseCapture => {
+            if app.mouse_capture_enabled {
+                execute!(terminal.backend_mut(), EnableMouseCapture)?;
+            } else {
+                execute!(terminal.backend_mut(), DisableMouseCapture)?;
+            }
+        }
+        AppAction::CopyToClipboard(text) => {
+            // OSC 52 goes straight to stdout, not through the ratatui backend.
+            let mut stdout = io::stdout();
+            if let Ok(outcome) = clipboard::write_osc52(&mut stdout, &text) {
+                app.set_copy_notice(outcome);
+            }
         }
     }
     Ok(())

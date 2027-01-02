@@ -7,11 +7,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, AppState, TranscriptEntry, truncate_chars};
+use crate::app::{App, AppState, TranscriptArea, TranscriptEntry, truncate_chars};
+use crate::selection::WrappedTranscript;
 
 const PROMPT: &str = "› ";
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let chunks = Layout::vertical([
         Constraint::Length(1),
@@ -34,8 +35,18 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         AppState::Running { .. } => Style::default().fg(Color::Yellow),
         AppState::Approval => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
     };
+    let mouse_style = if app.mouse_capture_enabled {
+        Style::default().fg(Color::Green)
+    } else {
+        Style::default().fg(Color::Yellow)
+    };
+    let mouse_label = if app.mouse_capture_enabled {
+        "Mouse: ON"
+    } else {
+        "Mouse: OFF"
+    };
     let workspace = short_path(&app.workspace.to_string_lossy(), 32);
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             "[Shervis]",
             Style::default()
@@ -48,24 +59,53 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         Span::raw(workspace),
         Span::raw(" | "),
         Span::styled(app.status_text(), status_style),
-        Span::raw(" | ? shortcuts: Enter send · PgUp/PgDn scroll · Ctrl+C stop/quit"),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+        Span::raw(" | "),
+        Span::styled(format!("{mouse_label} (F2/Alt+M)"), mouse_style),
+    ];
+    if let Some(notice) = &app.copy_notice {
+        spans.push(Span::raw(" | "));
+        spans.push(Span::styled(
+            notice.clone(),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    spans.push(Span::raw(
+        " | Enter send · PgUp/PgDn scroll · Ctrl+C stop/quit",
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_transcript(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let lines = build_transcript_lines(app);
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total_lines: usize = paragraph.line_count(area.width);
+    let wrapped = WrappedTranscript::from_lines(&lines, area.width);
+    let total = wrapped.lines.len();
     let visible = area.height as usize;
     let offset = if app.auto_scroll {
         0
     } else {
         app.scroll_offset
     };
-    let scroll = total_lines.saturating_sub(visible.saturating_add(offset));
-    let scroll_u16 = scroll.min(u16::MAX as usize) as u16;
-    frame.render_widget(paragraph.scroll((scroll_u16, 0)), area);
+    let scroll_top = total.saturating_sub(visible.saturating_add(offset));
+
+    let selection = app.selection;
+    let end = (scroll_top + visible).min(total);
+    let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(visible);
+    for row in scroll_top..end {
+        let highlight = selection.and_then(|sel| wrapped.row_highlight(sel, row));
+        visible_lines.push(wrapped.lines[row].to_ratatui_line(highlight));
+    }
+    frame.render_widget(Paragraph::new(visible_lines), area);
+
+    app.set_render_state(
+        wrapped,
+        TranscriptArea {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+        },
+        scroll_top,
+    );
 }
 
 fn build_transcript_lines(app: &App) -> Vec<Line<'static>> {
