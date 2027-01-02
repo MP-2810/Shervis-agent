@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod clipboard;
 mod config;
+mod selection;
 mod ui;
 
 use std::io;
@@ -10,9 +12,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, MouseEventKind,
-};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -24,8 +24,8 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use agent_core::engine::{AgentEngine, EngineConfig};
 use agent_core::policy::{DEFAULT_SHELL_ALLOW_PREFIXES, PolicyConfig, PolicyEngine};
 use agent_core::provider::openai_compat::OpenAiCompatProvider;
-use agent_core::schema::{Message, ModelProfile};
-use agent_core::session::{SessionMeta, SessionStore};
+use agent_core::schema::ModelProfile;
+use agent_core::session::SessionStore;
 use agent_core::shell::NativeShellAdapter;
 use agent_core::tools::{OutputLimiter, ToolRegistry};
 
@@ -114,11 +114,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let mut session = open_session(cli.session.clone(), &workspace, &profile)?;
-    if session.messages().is_empty() {
-        session.append(Message::system(config::system_prompt_text(
-            &config, &workspace,
-        )))?;
-    }
+    app::ensure_system_prompt(&mut session, &config, &workspace)?;
 
     if let Some(prompt) = cli.prompt {
         let mut stdout = io::stdout();
@@ -128,7 +124,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    run_tui(engine, session, profile, workspace).await
+    run_tui(engine, session, profile, workspace, config).await
 }
 
 fn cli_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -220,17 +216,7 @@ fn open_session(
     if existing {
         return Ok(SessionStore::load(&path)?);
     }
-    let session_id = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("session_{now}"));
-    let meta = SessionMeta {
-        session_id,
-        created_at_unix: now,
-        workspace_root: workspace.display().to_string(),
-        model: profile.model.clone(),
-    };
-    Ok(SessionStore::create(&path, meta)?)
+    Ok(app::create_session_file(path, workspace, &profile.model)?)
 }
 
 async fn run_tui(
@@ -238,8 +224,9 @@ async fn run_tui(
     session: SessionStore,
     profile: ModelProfile,
     workspace: PathBuf,
+    config: AppConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = App::new(engine, session, profile.name.clone(), workspace);
+    let mut app = App::with_config(engine, session, profile.name.clone(), workspace, config);
 
     // Restore the terminal before the default panic output if anything goes wrong.
     let default_hook = std::panic::take_hook();
@@ -276,7 +263,10 @@ async fn run_tui(
     Ok(())
 }
 
-async fn tui_loop<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<()> {
+async fn tui_loop<B: Backend + io::Write>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+) -> io::Result<()> {
     let mut events = EventStream::new();
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
@@ -284,15 +274,20 @@ async fn tui_loop<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::
             terminal_event = events.next() => {
                 match terminal_event {
                     Some(Ok(Event::Key(key))) => {
-                        if app.handle_key(key) == AppAction::Quit {
+                        let action = app.handle_key(key);
+                        if action == AppAction::Quit {
                             break;
                         }
+                        apply_action(action, terminal, app)?;
                     }
-                    Some(Ok(Event::Mouse(mouse))) => match mouse.kind {
-                        MouseEventKind::ScrollUp => app.handle_mouse_scroll(1),
-                        MouseEventKind::ScrollDown => app.handle_mouse_scroll(-1),
-                        _ => {}
-                    },
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        let action = app.handle_mouse(mouse);
+                        apply_action(action, terminal, app)?;
+                    }
+                    Some(Ok(Event::Resize(_, _))) => {
+                        // Wrapped row indices from the old width are stale.
+                        app.clear_selection();
+                    }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }
@@ -306,6 +301,31 @@ async fn tui_loop<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::
         }
         if app.should_quit {
             break;
+        }
+    }
+    Ok(())
+}
+
+fn apply_action<B: Backend + io::Write>(
+    action: AppAction,
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+) -> io::Result<()> {
+    match action {
+        AppAction::None | AppAction::Quit => {}
+        AppAction::ToggleMouseCapture => {
+            if app.mouse_capture_enabled {
+                execute!(terminal.backend_mut(), EnableMouseCapture)?;
+            } else {
+                execute!(terminal.backend_mut(), DisableMouseCapture)?;
+            }
+        }
+        AppAction::CopyToClipboard(text) => {
+            // OSC 52 goes straight to stdout, not through the ratatui backend.
+            let mut stdout = io::stdout();
+            if let Ok(outcome) = clipboard::write_osc52(&mut stdout, &text) {
+                app.set_copy_notice(outcome);
+            }
         }
     }
     Ok(())

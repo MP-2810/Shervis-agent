@@ -13,12 +13,20 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - if: runner.os != 'Windows'
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        if: runner.os != 'Windows'
         run: cargo test --workspace
-      - if: runner.os == 'Windows'
+      - name: cargo test (windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           cargo test --workspace 2>&1 | Tee-Object -FilePath ci-windows.log
