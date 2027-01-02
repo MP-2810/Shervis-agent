@@ -262,11 +262,20 @@ fn draw_approval(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(Span::raw(truncate_chars(&request.arguments, 800))),
         Line::from(""),
         Line::from(Span::styled(
-            "[y / Enter] Allow once    [n / Esc] Deny    [Ctrl+C] Cancel turn",
+            approval_hint_line(request.session_allow_hint.as_deref()),
             Style::default().fg(Color::Cyan),
         )),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn approval_hint_line(session_allow_hint: Option<&str>) -> String {
+    match session_allow_hint {
+        Some(hint) => format!(
+            "[y / Enter] Allow once    [a] Allow for session ({hint})    [n / Esc] Deny    [Ctrl+C] Cancel turn"
+        ),
+        None => "[y / Enter] Allow once    [n / Esc] Deny    [Ctrl+C] Cancel turn".to_string(),
+    }
 }
 
 fn short_path(path: &str, max_chars: usize) -> String {
@@ -303,7 +312,20 @@ fn cursor_display_pos(text: &str, cursor_char: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::cursor_display_pos;
+    use super::{approval_hint_line, cursor_display_pos};
+
+    #[test]
+    fn test_approval_hint_line_offers_session_allow_only_when_available() {
+        let with_hint = approval_hint_line(Some("tool: write_file"));
+        assert!(with_hint.contains("[a] Allow for session (tool: write_file)"));
+        assert!(with_hint.contains("[y / Enter] Allow once"));
+        assert!(with_hint.contains("[n / Esc] Deny"));
+
+        let without = approval_hint_line(None);
+        assert!(!without.contains("[a]"));
+        assert!(without.contains("[y / Enter] Allow once"));
+        assert!(without.contains("[n / Esc] Deny"));
+    }
 
     #[test]
     fn test_cursor_display_pos_counts_wide_chars_as_two_cells() {

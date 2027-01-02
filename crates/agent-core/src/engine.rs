@@ -3,14 +3,14 @@
 //! (no dangling `assistant(tool_calls)` entries) on denial or cancellation.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::policy::{PolicyDecision, PolicyEngine};
+use crate::policy::{PolicyDecision, PolicyEngine, SessionAllowlist};
 use crate::provider::{LlmProvider, ProviderError, StreamEvent};
 use crate::schema::{Message, ModelProfile, ToolCall};
 use crate::session::{SessionError, SessionStore};
@@ -39,6 +39,7 @@ impl Default for EngineConfig {
 pub enum ApprovalDecision {
     AllowOnce,
     Deny { reason: Option<String> },
+    AllowForSession,
 }
 
 #[derive(Debug)]
@@ -47,6 +48,9 @@ pub struct ApprovalRequest {
     pub tool_name: String,
     pub arguments: String,
     pub reason: String,
+    /// Human-readable scope that `AllowForSession` would record; `None` means the call
+    /// can never be remembered for the session (TUI must not offer `[a]`).
+    pub session_allow_hint: Option<String>,
     pub respond_to: oneshot::Sender<ApprovalDecision>,
 }
 
@@ -96,12 +100,13 @@ pub enum EngineError {
 
 pub struct AgentEngine {
     provider: Arc<dyn LlmProvider>,
-    profile: ModelProfile,
+    profile: RwLock<ModelProfile>,
     policy: Arc<PolicyEngine>,
     shell: Arc<dyn ShellAdapter>,
     limiter: Arc<OutputLimiter>,
     registry: Arc<ToolRegistry>,
     config: EngineConfig,
+    session_allows: RwLock<SessionAllowlist>,
 }
 
 impl AgentEngine {
@@ -117,12 +122,37 @@ impl AgentEngine {
     ) -> Self {
         Self {
             provider,
-            profile,
+            profile: RwLock::new(profile),
             policy,
             shell,
             limiter,
             registry,
             config,
+            session_allows: RwLock::new(SessionAllowlist::default()),
+        }
+    }
+
+    /// Snapshot of the active profile (the lock is never held across an `.await`).
+    pub fn current_profile(&self) -> ModelProfile {
+        match self.profile.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Switch the model used by subsequent steps/turns at runtime.
+    pub fn set_profile(&self, profile: ModelProfile) {
+        match self.profile.write() {
+            Ok(mut guard) => *guard = profile,
+            Err(poisoned) => *poisoned.into_inner() = profile,
+        }
+    }
+
+    /// Forget every "allow for this session" approval (used by `/clear`).
+    pub fn clear_session_allows(&self) {
+        match self.session_allows.write() {
+            Ok(mut guard) => guard.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
         }
     }
 
@@ -142,16 +172,16 @@ impl AgentEngine {
             }
             let _ = event_tx.send(CoreEvent::TurnStarted { step }).await;
 
-            let context = session.build_context_messages(
-                self.profile.max_context_chars,
-                self.config.keep_recent_turns,
-            );
+            // Clone a profile snapshot per step; the RwLock guard is released immediately.
+            let profile = self.current_profile();
+            let context = session
+                .build_context_messages(profile.max_context_chars, self.config.keep_recent_turns);
             let tool_defs = self.registry.openai_tool_definitions();
 
             let stream_result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(EngineError::Cancelled),
-                result = self.provider.stream_chat(&self.profile, &context, &tool_defs) => result,
+                result = self.provider.stream_chat(&profile, &context, &tool_defs) => result,
             };
             let mut stream = match stream_result {
                 Ok(stream) => stream,
@@ -236,18 +266,30 @@ impl AgentEngine {
                 // `Some` means the call was blocked before execution (deny or denied approval).
                 let mut blocked: Option<(String, bool)> = None;
 
-                match self.policy.evaluate(tc) {
+                let decision = {
+                    let allows = match self.session_allows.read() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    self.policy.evaluate_with_session(tc, &allows)
+                };
+                match decision {
                     PolicyDecision::Allow => {}
                     PolicyDecision::Deny { reason } => {
                         blocked = Some((format!("Policy denied: {reason}"), true));
                     }
                     PolicyDecision::Ask { reason } => {
                         let (respond_to, response) = oneshot::channel();
+                        let session_allow_hint = self
+                            .policy
+                            .session_allow_scope_for(tc)
+                            .map(|scope| scope.display_label());
                         let request = ApprovalRequest {
                             tool_call_id: tc.id.clone(),
                             tool_name: tc.function.name.clone(),
                             arguments: tc.function.arguments.clone(),
                             reason,
+                            session_allow_hint,
                             respond_to,
                         };
                         let _ = event_tx.send(CoreEvent::ApprovalRequired(request)).await;
@@ -263,6 +305,16 @@ impl AgentEngine {
 
                         match decision {
                             Ok(ApprovalDecision::AllowOnce) => {}
+                            Ok(ApprovalDecision::AllowForSession) => {
+                                // Only record a scope the policy itself considers safe; a spurious
+                                // AllowForSession on an unrememberable call just runs once.
+                                if let Some(scope) = self.policy.session_allow_scope_for(tc) {
+                                    match self.session_allows.write() {
+                                        Ok(mut guard) => guard.insert(scope),
+                                        Err(poisoned) => poisoned.into_inner().insert(scope),
+                                    }
+                                }
+                            }
                             Ok(ApprovalDecision::Deny { reason }) => {
                                 let detail = reason.unwrap_or_else(|| "denied".to_string());
                                 blocked =
@@ -385,7 +437,7 @@ fn preview_chars(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::provider::EventStream;
-    use crate::schema::{FunctionCall, Role, ToolCall};
+    use crate::schema::{FunctionCall, ModelProfile, Role, ToolCall};
     use async_trait::async_trait;
     use serde_json::{Map, Value, json};
     use std::collections::VecDeque;
@@ -397,6 +449,7 @@ mod tests {
         responses: Mutex<VecDeque<Vec<StreamEvent>>>,
         fallback: Vec<StreamEvent>,
         captured: Mutex<Vec<Vec<Message>>>,
+        seen_profiles: Mutex<Vec<ModelProfile>>,
     }
 
     impl MockProvider {
@@ -406,11 +459,16 @@ mod tests {
                 responses: Mutex::new(responses.into()),
                 fallback,
                 captured: Mutex::new(Vec::new()),
+                seen_profiles: Mutex::new(Vec::new()),
             })
         }
 
         fn captured(&self) -> Vec<Vec<Message>> {
             self.captured.lock().unwrap().clone()
+        }
+
+        fn captured_profiles(&self) -> Vec<ModelProfile> {
+            self.seen_profiles.lock().unwrap().clone()
         }
     }
 
@@ -418,11 +476,12 @@ mod tests {
     impl LlmProvider for MockProvider {
         async fn stream_chat(
             &self,
-            _profile: &ModelProfile,
+            profile: &ModelProfile,
             messages: &[Message],
             _tools: &[Value],
         ) -> Result<EventStream, ProviderError> {
             self.captured.lock().unwrap().push(messages.to_vec());
+            self.seen_profiles.lock().unwrap().push(profile.clone());
             let script = self
                 .responses
                 .lock()
@@ -756,5 +815,184 @@ mod tests {
             assert_eq!(tool_msg.tool_call_id.as_deref(), Some(tc.id.as_str()));
             assert_eq!(tool_msg.content.as_deref(), Some("[cancelled by user]"));
         }
+    }
+
+    /// Drive one `run_user_turn`, replying to approval requests from `decisions` in order.
+    /// Returns the turn result plus the `session_allow_hint` of every approval asked for.
+    async fn run_turn_collect_approvals(
+        engine: &AgentEngine,
+        session: &mut SessionStore,
+        input: &str,
+        decisions: Vec<ApprovalDecision>,
+    ) -> (Result<TurnSummary, EngineError>, Vec<Option<String>>) {
+        let (tx, mut rx) = mpsc::channel(256);
+        let driver = async {
+            let mut queue: VecDeque<ApprovalDecision> = decisions.into();
+            let mut hints = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if let CoreEvent::ApprovalRequired(req) = event {
+                    hints.push(req.session_allow_hint.clone());
+                    let reply = queue.pop_front().unwrap_or(ApprovalDecision::Deny {
+                        reason: Some("unexpected approval request".to_string()),
+                    });
+                    let _ = req.respond_to.send(reply);
+                }
+            }
+            hints
+        };
+        let turn = engine.run_user_turn(session, input.to_string(), tx, CancellationToken::new());
+        let (result, hints) = tokio::join!(turn, driver);
+        (result, hints)
+    }
+
+    #[tokio::test]
+    async fn test_engine_allow_for_session_skips_second_prompt_and_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = MockProvider::scripted(vec![
+            completion(Message::assistant(
+                None,
+                vec![make_tc(
+                    "w1",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "one"}),
+                    None,
+                )],
+            )),
+            completion(Message::assistant(
+                Some("first written".to_string()),
+                vec![],
+            )),
+            completion(Message::assistant(
+                None,
+                vec![make_tc(
+                    "w2",
+                    "write_file",
+                    json!({"path": "b.txt", "content": "two"}),
+                    None,
+                )],
+            )),
+            completion(Message::assistant(
+                Some("second written".to_string()),
+                vec![],
+            )),
+            completion(Message::assistant(
+                None,
+                vec![make_tc(
+                    "w3",
+                    "write_file",
+                    json!({"path": "c.txt", "content": "three"}),
+                    None,
+                )],
+            )),
+            completion(Message::assistant(
+                Some("third written".to_string()),
+                vec![],
+            )),
+        ]);
+        let engine = engine_with(tmp.path(), provider, 5);
+        let mut session = SessionStore::in_memory(None);
+
+        // first write: prompted once, user chooses "allow for session"
+        let (result, hints) = run_turn_collect_approvals(
+            &engine,
+            &mut session,
+            "write a",
+            vec![ApprovalDecision::AllowForSession],
+        )
+        .await;
+        assert_eq!(hints, vec![Some("tool: write_file".to_string())]);
+        assert_eq!(result.unwrap().steps_used, 2);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("a.txt")).unwrap(),
+            "one"
+        );
+
+        // second write: no approval prompt at all
+        let (result, hints) =
+            run_turn_collect_approvals(&engine, &mut session, "write b", vec![]).await;
+        assert!(
+            hints.is_empty(),
+            "expected no approval prompt, got {hints:?}"
+        );
+        assert_eq!(result.unwrap().steps_used, 2);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("b.txt")).unwrap(),
+            "two"
+        );
+
+        // after clearing the session allowlist the prompt comes back
+        engine.clear_session_allows();
+        let (result, hints) = run_turn_collect_approvals(
+            &engine,
+            &mut session,
+            "write c",
+            vec![ApprovalDecision::AllowOnce],
+        )
+        .await;
+        assert_eq!(hints.len(), 1);
+        assert_eq!(result.unwrap().steps_used, 2);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("c.txt")).unwrap(),
+            "three"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_engine_set_profile_switches_model_at_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "hello").unwrap();
+        let provider = MockProvider::scripted(vec![
+            completion(Message::assistant(
+                None,
+                vec![make_tc(
+                    "call_1",
+                    "read_file",
+                    json!({"path": "a.txt"}),
+                    Some("sig_profile"),
+                )],
+            )),
+            completion(Message::assistant(Some("done A".to_string()), vec![])),
+            completion(Message::assistant(Some("done B".to_string()), vec![])),
+        ]);
+        let engine = engine_with(tmp.path(), provider.clone(), 5);
+        assert_eq!(engine.current_profile().name, "mock");
+
+        let mut session = SessionStore::in_memory(None);
+        let (result, _) = run_turn_collect_approvals(&engine, &mut session, "read", vec![]).await;
+        assert_eq!(result.unwrap().steps_used, 2);
+
+        let mut profile_b = engine.current_profile();
+        profile_b.name = "profile-b".to_string();
+        profile_b.model = "model-b".to_string();
+        profile_b.reasoning_effort = Some("high".to_string());
+        engine.set_profile(profile_b);
+        assert_eq!(engine.current_profile().model, "model-b");
+
+        let (result, _) = run_turn_collect_approvals(&engine, &mut session, "again", vec![]).await;
+        assert_eq!(result.unwrap().steps_used, 1);
+
+        let profiles = provider.captured_profiles();
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles[0].model, "mock-model");
+        assert_eq!(profiles[1].model, "mock-model");
+        assert_eq!(profiles[2].name, "profile-b");
+        assert_eq!(profiles[2].model, "model-b");
+        assert_eq!(profiles[2].reasoning_effort.as_deref(), Some("high"));
+
+        // the earlier thought_signature is still replayed after the switch
+        let captured = provider.captured();
+        let third = &captured[2];
+        let assistant = third
+            .iter()
+            .find(|m| m.role == Role::Assistant && !m.tool_calls.is_empty())
+            .expect("replayed history must include the tool_call assistant message");
+        assert_eq!(
+            assistant.tool_calls[0]
+                .extra
+                .get("extra_content")
+                .and_then(|v| v.pointer("/google/thought_signature"))
+                .and_then(|v| v.as_str()),
+            Some("sig_profile")
+        );
     }
 }
